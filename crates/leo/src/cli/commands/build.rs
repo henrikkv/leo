@@ -16,8 +16,8 @@
 
 use super::*;
 
-use leo_ast::{NetworkName, NodeBuilder, Program, Stub};
-use leo_compiler::{AstSnapshots, Compiled, Compiler, CompilerOptions};
+use leo_ast::{NetworkName, NodeBuilder, Program, Stub, TypeInterner};
+use leo_compiler::{Compiled, Compiler, CompilerOptions};
 use leo_package::{ABI_FILENAME, Package};
 use leo_span::Symbol;
 
@@ -54,16 +54,7 @@ struct ProgramForValidation {
 
 impl From<BuildOptions> for CompilerOptions {
     fn from(options: BuildOptions) -> Self {
-        Self {
-            ast_spans_enabled: options.enable_ast_spans,
-            ast_snapshots: if options.enable_all_ast_snapshots {
-                AstSnapshots::All
-            } else {
-                AstSnapshots::Some(options.ast_snapshots.into_iter().collect())
-            },
-            initial_ast: options.enable_all_ast_snapshots | options.enable_initial_ast_snapshot,
-            no_std: options.no_std,
-        }
+        Self { no_std: options.no_std }
     }
 }
 
@@ -201,7 +192,12 @@ fn handle_build(command: &LeoBuild, context: Context) -> Result<<LeoBuild as Com
     // so the prebuilt stub is shared across the build instead of recompiled per unit.
     // `inject_std_library` short-circuits when it finds this entry.
     if !build_options.no_std {
-        let std_stub = Compiler::build_std_stub(handler.clone(), Rc::clone(&node_builder), network)?;
+        let std_stub = Compiler::build_std_stub(
+            handler.clone(),
+            Rc::clone(&node_builder),
+            network,
+            Rc::new(TypeInterner::default()),
+        )?;
         stubs.insert(Symbol::intern(leo_std::library_name()), std_stub);
     }
 
@@ -289,15 +285,12 @@ fn handle_build(command: &LeoBuild, context: Context) -> Result<<LeoBuild as Com
 
                 let is_main = source == &main_source_path;
                 if is_main || unit.kind.is_test() {
-                    // Compile the program (main or test). AST snapshots, if enabled, land
-                    // under this unit's own `build/<name>/snapshots/` directory.
-                    let snapshots_directory = package.unit_snapshots_directory(&unit_name);
+                    // Compile the program (main or test).
                     let compiled = compile_leo_source_directory(
                         source, // entry file
                         &source_dir,
                         unit.name,
                         unit.kind.is_test(),
-                        &snapshots_directory,
                         &handler,
                         &node_builder,
                         build_options.clone(),
@@ -362,12 +355,10 @@ fn handle_build(command: &LeoBuild, context: Context) -> Result<<LeoBuild as Com
                     // dependencies are parsed only; their semantics are validated when their own
                     // `leo build` is run.
                     let library = if primary_name == Some(unit.name) {
-                        let snapshots_directory = package.unit_snapshots_directory(&unit_name);
                         let (lib, interfaces) = build_leo_source_directory_library(
                             source,
                             &source_dir,
                             unit.name,
-                            &snapshots_directory,
                             &handler,
                             &node_builder,
                             build_options.clone(),
@@ -437,13 +428,11 @@ fn handle_build(command: &LeoBuild, context: Context) -> Result<<LeoBuild as Com
             continue;
         }
         let source_dir = directory.join("src");
-        let snapshots_directory = package.unit_snapshots_directory(&unit_name);
         let compiled = compile_leo_source_directory(
             source,
             &source_dir,
             unit.name,
             false,
-            &snapshots_directory,
             &handler,
             &node_builder,
             build_options.clone(),
@@ -586,7 +575,6 @@ fn compile_leo_source_directory(
     source_directory: &Path,
     program_name: Symbol,
     is_test: bool,
-    output_path: &Path,
     handler: &Handler,
     node_builder: &Rc<NodeBuilder>,
     options: BuildOptions,
@@ -594,8 +582,9 @@ fn compile_leo_source_directory(
     network: NetworkName,
     rename: Option<String>,
 ) -> Result<Compiled> {
-    // Print a newline for better formatting.
-    println!();
+    if !is_test {
+        println!();
+    }
     tracing::info!("🔨 Compiling '{program_name}'");
     // Capture before `options` is consumed by the conversion below.
     let print_checksums = options.checksums;
@@ -605,7 +594,6 @@ fn compile_leo_source_directory(
         is_test,
         handler.clone(),
         Rc::clone(node_builder),
-        output_path.to_path_buf(),
         Some(options.into()),
         stubs,
         network,
@@ -640,29 +628,43 @@ fn compile_leo_source_directory(
     }
 
     let (size_kb, max_kb, warning) = format_program_size(program_size, MAX_PROGRAM_SIZE);
-    tracing::info!("    Program size: {size_kb:.2} KB / {max_kb:.2} KB");
     if let Some(msg) = warning {
         tracing::warn!("⚠️  Program '{program_name}' is {msg}.");
     }
 
-    tracing::info!("✅ Compiled '{program_name}' into Aleo instructions.");
+    if !is_test {
+        tracing::info!("    Program size: {size_kb:.2} KB / {max_kb:.2} KB");
+        tracing::info!("✅ Compiled '{program_name}' into Aleo instructions.");
+    }
 
-    // Print checksums for all additional bytecodes (imports).
-    for import in &compiled.imports {
-        // Compute checksum depending on network.
-        let dep_checksum: String = match network {
-            NetworkName::MainnetV0 => {
-                SvmProgram::<MainnetV0>::from_str(&import.bytecode)?.to_checksum().iter().join(", ")
-            }
-            NetworkName::TestnetV0 => {
-                SvmProgram::<TestnetV0>::from_str(&import.bytecode)?.to_checksum().iter().join(", ")
-            }
-            NetworkName::CanaryV0 => {
-                SvmProgram::<CanaryV0>::from_str(&import.bytecode)?.to_checksum().iter().join(", ")
-            }
-        };
+    // Print import checksums only when explicitly requested.
+    if print_checksums {
+        for import in &compiled.imports {
+            // Compute checksum depending on network.
+            let dep_checksum: String = match network {
+                NetworkName::MainnetV0 => {
+                    SvmProgram::<MainnetV0>::from_str(&import.bytecode)?.to_checksum().iter().join(", ")
+                }
+                NetworkName::TestnetV0 => {
+                    SvmProgram::<TestnetV0>::from_str(&import.bytecode)?.to_checksum().iter().join(", ")
+                }
+                NetworkName::CanaryV0 => {
+                    SvmProgram::<CanaryV0>::from_str(&import.bytecode)?.to_checksum().iter().join(", ")
+                }
+            };
 
-        tracing::info!("    Import '{}': checksum = '[{dep_checksum}]'", import.name);
+            tracing::info!("    Import '{}': checksum = '[{dep_checksum}]'", import.name);
+        }
+    }
+
+    // Import sizes track the primary program size rather than the checksums:
+    // both answer "will this fit on chain", so they print together.
+    if !is_test {
+        for import in &compiled.imports {
+            let import_size = import.bytecode.len();
+            let (size_kb, max_kb, _warning) = format_program_size(import_size, MAX_PROGRAM_SIZE);
+            tracing::info!("    Import '{}': program size: {size_kb:.2} KB / {max_kb:.2} KB", import.name);
+        }
     }
 
     Ok(compiled)
@@ -686,7 +688,6 @@ fn parse_leo_source_directory(
         false,
         handler.clone(),
         Rc::clone(node_builder),
-        std::path::PathBuf::default(),
         Some(options.into()),
         IndexMap::new(),
         network,
@@ -753,7 +754,6 @@ fn parse_leo_source_directory_library(
         false,
         handler.clone(),
         Rc::clone(node_builder),
-        std::path::PathBuf::default(),
         Some(options.into()),
         IndexMap::new(),
         network,
@@ -770,7 +770,6 @@ fn build_leo_source_directory_library(
     entry_file_path: &Path,
     source_directory: &Path,
     library_name: Symbol,
-    snapshots_directory: &Path,
     handler: &Handler,
     node_builder: &Rc<NodeBuilder>,
     options: BuildOptions,
@@ -786,7 +785,6 @@ fn build_leo_source_directory_library(
         false,
         handler.clone(),
         Rc::clone(node_builder),
-        snapshots_directory.to_path_buf(),
         Some(options.into()),
         stubs,
         network,

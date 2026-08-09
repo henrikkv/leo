@@ -49,11 +49,11 @@ impl<'a> TransformVisitor<'a> {
     /// Check if a names an optional type. We don't need to check the type
     /// recursively with the sumbol table, hiding optionals behind structs is
     /// allowed.
-    fn names_optional_type(ty: &Type) -> bool {
+    fn names_optional_type(ty: &TypeKind) -> bool {
         match ty {
-            Type::Optional(_) => true,
-            Type::Tuple(tuple) => tuple.elements().iter().any(Self::names_optional_type),
-            Type::Array(array) => Self::names_optional_type(array.element_type()),
+            TypeKind::Optional(_) => true,
+            TypeKind::Tuple(tuple) => tuple.elements().iter().any(Self::names_optional_type),
+            TypeKind::Array(array) => Self::names_optional_type(array.element_type()),
             _ => false,
         }
     }
@@ -234,6 +234,10 @@ impl AstReconstructor for TransformVisitor<'_> {
     type AdditionalInput = ();
     type AdditionalOutput = Vec<Statement>;
 
+    fn interner(&self) -> &TypeInterner {
+        &self.state.types
+    }
+
     /* Expressions */
     fn reconstruct_call(&mut self, input: CallExpression, _additional: &()) -> (Expression, Self::AdditionalOutput) {
         let function_location = input.function.expect_global_location();
@@ -288,7 +292,7 @@ impl AstReconstructor for TransformVisitor<'_> {
                     "this function returns a type naming an optional",
                 ) ||
                 mandatory_cond(
-                    callee.input.iter().any(|arg| Self::names_optional_type(&arg.type_)),
+                    callee.input.iter().any(|arg| Self::names_optional_type(arg.type_.kind())),
                     "this function has an argument naming an optional",
                 ) ||
                 mandatory_cond(
@@ -300,7 +304,7 @@ impl AstReconstructor for TransformVisitor<'_> {
                 // Has no arguments
                 optional_cond(callee.input.is_empty()) ||
                 // Has only empty arguments
-                optional_cond(callee.input.iter().all(|arg| arg.type_.is_empty()))
+                optional_cond(callee.input.iter().all(|arg| arg.type_.kind().is_empty()))
                 }
                 Variant::EntryPoint | Variant::Finalize | Variant::View => false,
             };
@@ -343,7 +347,7 @@ impl AstReconstructor for TransformVisitor<'_> {
                 Ok(pending) => {
                     self.pending_iterative_inline = Some(pending);
                     let id = self.state.node_builder.next_id();
-                    self.state.type_table.insert(id, Type::Unit);
+                    self.state.type_table.insert(id, Type::UNIT);
                     return (UnitExpression { span: Default::default(), id }.into(), Vec::new());
                 }
                 Err(statements) => statements,
@@ -360,7 +364,7 @@ impl AstReconstructor for TransformVisitor<'_> {
                 }
                 _ => {
                     let id = self.state.node_builder.next_id();
-                    self.state.type_table.insert(id, Type::Unit);
+                    self.state.type_table.insert(id, Type::UNIT);
                     UnitExpression { span: Default::default(), id }.into()
                 }
             };
@@ -471,15 +475,19 @@ impl TransformVisitor<'_> {
     /// Assembles a `FromLeo` stub's program from `reconstructed_functions`. `input.stubs` is
     /// always empty on a stub's program (only the top-level `Program` carries stubs), so it
     /// passes through unchanged.
-    fn assemble_from_leo_program(&self, input: Program) -> Program {
+    fn assemble_from_leo_program(&mut self, input: Program) -> Program {
+        let caller_program = self.program;
         let program_scopes =
             input.program_scopes.into_iter().map(|(id, scope)| (id, self.assemble_from_leo_scope(id, scope))).collect();
         let modules = input.modules.into_iter().map(|(mid, m)| (mid, self.assemble_module(m))).collect();
+        self.program = caller_program;
         Program { program_scopes, modules, stubs: input.stubs, imports: input.imports }
     }
 
     /// Assembles a single ProgramScope for a FromLeo stub from reconstructed_functions.
-    fn assemble_from_leo_scope(&self, program_name: Symbol, input: ProgramScope) -> ProgramScope {
+    fn assemble_from_leo_scope(&mut self, program_name: Symbol, input: ProgramScope) -> ProgramScope {
+        self.program = program_name;
+
         // Entry-point functions must appear before finalize functions so the type checker
         // can populate async_function_callers before visiting finalizers. Top-level closures
         // stay in the stub — same-program callers (in the stub's own entry points) and cross-
@@ -497,7 +505,7 @@ impl TransformVisitor<'_> {
             storage_variables: input.storage_variables,
             functions,
             interfaces: input.interfaces,
-            constructor: input.constructor,
+            constructor: input.constructor.map(|constructor| self.reconstruct_constructor(constructor)),
             consts: input.consts,
             span: input.span,
         }

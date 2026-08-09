@@ -18,9 +18,19 @@
 //!
 //! The [`Compiler`] type compiles Leo programs into R1CS circuits.
 
-use crate::{AstSnapshots, CompilerOptions, errors};
+use crate::{CompilerOptions, errors};
 
-use leo_ast::{AleoProgram, FunctionStub, Identifier, Library, NetworkName, NodeBuilder, ProgramId, Stub};
+use leo_ast::{
+    AleoProgram,
+    FunctionStub,
+    Identifier,
+    Library,
+    NetworkName,
+    NodeBuilder,
+    ProgramId,
+    Stub,
+    TypeInterner,
+};
 pub use leo_ast::{Ast, DiGraph, Program};
 use leo_errors::{Handler, Result};
 use leo_package::{
@@ -60,6 +70,8 @@ pub struct FrontendAnalysis<'a> {
     pub symbol_table: &'a SymbolTable,
     /// Type information produced by semantic frontend passes.
     pub type_table: &'a TypeTable,
+    /// Canonical type interner used to resolve `TypeTable` handles.
+    pub types: &'a leo_ast::TypeInterner,
 }
 
 /// Import stubs together with the filesystem inputs that invalidate them.
@@ -92,8 +104,6 @@ pub struct Compiled {
 
 /// The primary entry point of the Leo compiler.
 pub struct Compiler {
-    /// The path to where the compiler outputs all generated files.
-    output_directory: PathBuf,
     /// The name of the compilation unit (program or library).
     pub unit_name: Option<String>,
     /// When set, recompile under this on-chain name instead of the one the source
@@ -136,6 +146,7 @@ impl Compiler {
         let mut program = leo_parser::parse_program(
             self.state.handler.clone(),
             &self.state.node_builder,
+            &self.state.types,
             &source_file,
             &modules,
             self.state.network,
@@ -177,11 +188,6 @@ impl Compiler {
         }
 
         self.state.ast = Ast::Program(program);
-
-        if self.compiler_options.initial_ast {
-            self.write_ast_to_json("initial.json")?;
-            self.write_ast("initial.ast")?;
-        }
 
         Ok(())
     }
@@ -240,6 +246,7 @@ impl Compiler {
         self.state.ast = Ast::Library(leo_parser::parse_library(
             self.state.handler.clone(),
             &self.state.node_builder,
+            &self.state.types,
             library_name,
             &source_file,
             &module_files,
@@ -251,11 +258,6 @@ impl Compiler {
         // way programs do, so adopt the name supplied by the caller if none was pre-set.
         if self.unit_name.is_none() {
             self.unit_name = Some(library_name.to_string());
-        }
-
-        if self.compiler_options.initial_ast {
-            self.write_ast_to_json("initial.json")?;
-            self.write_ast("initial.ast")?;
         }
 
         Ok(())
@@ -319,20 +321,47 @@ impl Compiler {
             ast: &self.state.ast,
             symbol_table: &self.state.symbol_table,
             type_table: &self.state.type_table,
+            types: &self.state.types,
         })
     }
 
-    /// Returns a new Leo compiler.
+    /// Allocates a fresh [`TypeInterner`]. Use [`Compiler::new_with_types`] when this
+    /// compiler's output will be merged into another compiler's AST — otherwise the
+    /// merged `TypeNode` handles refer to a dropped arena.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         expected_unit_name: Option<String>,
         is_test: bool,
         handler: Handler,
         node_builder: Rc<NodeBuilder>,
-        output_directory: PathBuf,
         compiler_options: Option<CompilerOptions>,
         import_stubs: IndexMap<Symbol, Stub>,
         network: NetworkName,
+    ) -> Self {
+        Self::new_with_types(
+            expected_unit_name,
+            is_test,
+            handler,
+            node_builder,
+            compiler_options,
+            import_stubs,
+            network,
+            Rc::new(TypeInterner::default()),
+        )
+    }
+
+    /// Constructor for helper compilers whose output must resolve against a parent's interner.
+    /// See [`Compiler::build_std_stub`] and `load_source_dependency_stub` for typical callers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_types(
+        expected_unit_name: Option<String>,
+        is_test: bool,
+        handler: Handler,
+        node_builder: Rc<NodeBuilder>,
+        compiler_options: Option<CompilerOptions>,
+        import_stubs: IndexMap<Symbol, Stub>,
+        network: NetworkName,
+        types: Rc<TypeInterner>,
     ) -> Self {
         Self {
             state: CompilerState {
@@ -340,9 +369,9 @@ impl Compiler {
                 node_builder: Rc::clone(&node_builder),
                 is_test,
                 network,
+                types,
                 ..Default::default()
             },
-            output_directory,
             unit_name: expected_unit_name,
             rename: None,
             compiler_options: compiler_options.unwrap_or_default(),
@@ -356,22 +385,12 @@ impl Compiler {
     }
 
     /// Runs a compiler pass and checks whether the caller still wants the
-    /// result once the pass and any requested snapshots have completed.
+    /// result once the pass has completed.
     fn do_pass_with_check<P: Pass, C>(&mut self, input: P::Input, should_continue: &mut C) -> Result<P::Output>
     where
         C: FnMut() -> Result<()>,
     {
         let output = P::do_pass(input, &mut self.state)?;
-
-        let write = match &self.compiler_options.ast_snapshots {
-            AstSnapshots::All => true,
-            AstSnapshots::Some(passes) => passes.contains(P::NAME),
-        };
-
-        if write {
-            self.write_ast_to_json(&format!("{}.json", P::NAME))?;
-            self.write_ast(&format!("{}.ast", P::NAME))?;
-        }
 
         should_continue()?;
         Ok(output)
@@ -738,48 +757,6 @@ impl Compiler {
         }
     }
 
-    /// Writes the AST to a JSON file under the unit's snapshots directory.
-    fn write_ast_to_json(&self, filename: &str) -> Result<()> {
-        // No snapshots directory configured (parse-only preflight or LSP); skip rather than dump into the CWD.
-        if self.output_directory.as_os_str().is_empty() {
-            return Ok(());
-        }
-        // Snapshots are opt-in; create the directory lazily on first write.
-        fs::create_dir_all(&self.output_directory)
-            .map_err(|e| crate::errors::failed_ast_file(self.output_directory.display(), e))?;
-        let dir = self.output_directory.clone();
-        if self.compiler_options.ast_spans_enabled {
-            match &self.state.ast {
-                Ast::Program(program) => leo_ast::write_ast_json(program, dir, filename)?,
-                Ast::Library(library) => leo_ast::write_ast_json(library, dir, filename)?,
-            }
-        } else {
-            match &self.state.ast {
-                Ast::Program(program) => leo_ast::write_ast_json_filtered(program, dir, filename, &["_span", "span"])?,
-                Ast::Library(library) => leo_ast::write_ast_json_filtered(library, dir, filename, &["_span", "span"])?,
-            }
-        }
-        Ok(())
-    }
-
-    /// Writes the AST to a file (Leo syntax, not JSON) under the unit's snapshots directory.
-    fn write_ast(&self, filename: &str) -> Result<()> {
-        // No snapshots directory configured (parse-only preflight or LSP); skip rather than dump into the CWD.
-        if self.output_directory.as_os_str().is_empty() {
-            return Ok(());
-        }
-        // Snapshots are opt-in; create the directory lazily on first write.
-        fs::create_dir_all(&self.output_directory)
-            .map_err(|e| crate::errors::failed_ast_file(self.output_directory.display(), e))?;
-        let full_filename = self.output_directory.join(filename);
-
-        let contents = self.state.ast.to_string();
-
-        fs::write(&full_filename, contents).map_err(|e| crate::errors::failed_ast_file(full_filename.display(), e))?;
-
-        Ok(())
-    }
-
     /// Resolves and registers all import stubs for the current program.
     ///
     /// This method performs a graph traversal over the program’s import relationships to:
@@ -906,22 +883,26 @@ impl Compiler {
     /// Callers that compile multiple units against a shared `NodeBuilder` can invoke this once
     /// and pass the resulting stub into each per-unit `Compiler` via `import_stubs`, avoiding
     /// re-parsing and re-type-checking `std` for every unit.
-    pub fn build_std_stub(handler: Handler, node_builder: Rc<NodeBuilder>, network: NetworkName) -> Result<Stub> {
+    pub fn build_std_stub(
+        handler: Handler,
+        node_builder: Rc<NodeBuilder>,
+        network: NetworkName,
+        types: Rc<TypeInterner>,
+    ) -> Result<Stub> {
         let std_name = Symbol::intern(leo_std::library_name());
 
-        let mut sub_compiler = Compiler::new(
+        let mut sub_compiler = Compiler::new_with_types(
             Some(leo_std::library_name().to_string()),
             false,
             handler,
             node_builder,
-            PathBuf::new(),
             Some(CompilerOptions {
                 // avoid infinite recursion
                 no_std: true,
-                ..CompilerOptions::default()
             }),
             IndexMap::new(),
             network,
+            types,
         );
 
         let module_refs: Vec<(&str, FileName)> =
@@ -964,8 +945,12 @@ impl Compiler {
             return Ok(());
         }
 
-        let mut stub =
-            Self::build_std_stub(self.state.handler.clone(), Rc::clone(&self.state.node_builder), self.state.network)?;
+        let mut stub = Self::build_std_stub(
+            self.state.handler.clone(),
+            Rc::clone(&self.state.node_builder),
+            self.state.network,
+            Rc::clone(&self.state.types),
+        )?;
         for parent in parents {
             stub.add_parent(parent);
         }
@@ -1053,8 +1038,12 @@ impl Compiler {
 /// The returned `watch_paths` cover the manifests and source files that can
 /// change the stub set. Editor caches can hash or stat those paths to know when
 /// dependency-backed semantic state must be rebuilt.
-pub fn load_import_stubs_for_package(package_root: &Path, network: NetworkName) -> Result<LoadedImportStubs> {
-    load_import_stubs_for_package_with_file_source(package_root, network, &DiskFileSource)
+pub fn load_import_stubs_for_package(
+    package_root: &Path,
+    network: NetworkName,
+    types: &Rc<TypeInterner>,
+) -> Result<LoadedImportStubs> {
+    load_import_stubs_for_package_with_file_source(package_root, network, &DiskFileSource, types)
 }
 
 /// Load local dependency stubs using an explicit file source for Leo source reads.
@@ -1067,6 +1056,7 @@ pub fn load_import_stubs_for_package_with_file_source(
     package_root: &Path,
     network: NetworkName,
     file_source: &impl FileSource,
+    types: &Rc<TypeInterner>,
 ) -> Result<LoadedImportStubs> {
     create_session_if_not_set_then(|_| {
         let package_root =
@@ -1097,6 +1087,7 @@ pub fn load_import_stubs_for_package_with_file_source(
                     dependency_source_directory(directory, source),
                     network,
                     file_source,
+                    types,
                 )?,
             };
             import_stubs.insert(unit.name, stub);
@@ -1220,18 +1211,19 @@ fn load_source_dependency_stub(
     source_directory: PathBuf,
     network: NetworkName,
     file_source: &impl FileSource,
+    types: &Rc<TypeInterner>,
 ) -> Result<Stub> {
     let handler = Handler::default();
     let node_builder = Rc::new(NodeBuilder::default());
-    let mut compiler = Compiler::new(
+    let mut compiler = Compiler::new_with_types(
         Some(unit.name.to_string()),
         false,
         handler,
         node_builder,
-        PathBuf::default(),
         Some(CompilerOptions::default()),
         IndexMap::new(),
         network,
+        Rc::clone(types),
     );
 
     match unit.kind {
@@ -1351,16 +1343,8 @@ mod tests {
 
             let handler = Handler::default();
             let node_builder = Rc::new(NodeBuilder::default());
-            let mut compiler = Compiler::new(
-                None,
-                false,
-                handler,
-                node_builder,
-                PathBuf::from("/unused"),
-                None,
-                IndexMap::new(),
-                NetworkName::TestnetV0,
-            );
+            let mut compiler =
+                Compiler::new(None, false, handler, node_builder, None, IndexMap::new(), NetworkName::TestnetV0);
 
             let library = compiler
                 .parse_library_from_directory_with_file_source(
@@ -1402,7 +1386,6 @@ mod tests {
                 false,
                 handler,
                 node_builder,
-                PathBuf::from("/unused"),
                 None,
                 IndexMap::new(),
                 NetworkName::TestnetV0,
@@ -1447,7 +1430,6 @@ mod tests {
                 false,
                 handler,
                 node_builder,
-                PathBuf::from("/unused"),
                 None,
                 IndexMap::new(),
                 NetworkName::TestnetV0,
@@ -1479,7 +1461,6 @@ mod tests {
                 false,
                 handler,
                 node_builder,
-                PathBuf::from("/unused"),
                 None,
                 IndexMap::new(),
                 NetworkName::TestnetV0,
@@ -1528,9 +1509,8 @@ mod tests {
                 false,
                 handler,
                 node_builder,
-                PathBuf::new(),
                 // `no_std` avoids injecting `std` into itself.
-                Some(crate::CompilerOptions { no_std: true, ..Default::default() }),
+                Some(crate::CompilerOptions { no_std: true }),
                 IndexMap::new(),
                 NetworkName::TestnetV0,
             );

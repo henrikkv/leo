@@ -1,6 +1,6 @@
 [package]
 name = "leo-ast"
-version = "4.3.2"
+version = "4.4.1"
 authors = [ "The Leo Team <leo@provable.com>" ]
 description = "Abstract syntax tree (AST) for the Leo programming language"
 homepage = "https://leo-lang.org"
@@ -27,6 +27,7 @@ leo-errors      = { workspace = true }
 leo-span        = { workspace = true }
 # third party dependencies
 anyhow          = { workspace = true }
+fxhash          = { workspace = true }
 indexmap        = { workspace = true }
 itertools       = { workspace = true }
 serde           = { workspace = true }

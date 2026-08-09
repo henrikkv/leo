@@ -23,6 +23,9 @@ pub use assigner::*;
 mod block_to_function_rewriter;
 pub use block_to_function_rewriter::*;
 
+pub(crate) mod function_effects;
+pub(crate) use function_effects::function_writes_state;
+
 mod rename_table;
 pub use rename_table::*;
 
@@ -50,7 +53,7 @@ pub use type_table::*;
 /// can lower to assertions or storage reads must still be evaluated even when
 /// their result is unused.
 pub(crate) fn expression_can_be_discarded(expr: &Expression, state: &CompilerState) -> bool {
-    expr.is_pure(&|id| state.type_table.get(&id).expect("Types should be assigned."))
+    expr.is_pure(&|id| state.types.resolve(state.type_table.get(&id).expect("Types should be assigned.")))
         && !contains_non_discardable_operation(expr, state)
 }
 

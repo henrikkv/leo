@@ -23,10 +23,10 @@ where `<NAME>` is the name of the imported program or library, and `<LOCAL>` is 
 To add a program already deployed onchain as a dependency to your project, run the following command:
 
 ```bash
-leo add --network <NAME>
+leo add <NAME> --network
 ```
 
-where `<NAME>` is the name of the imported program.
+`<NAME>` is the name of the imported program. Leo makes sure that the program exists before it changes `program.json`.
 
 To add another member of the enclosing workspace as a dependency:
 
@@ -54,13 +54,21 @@ Libraries can only be added as local or git dependencies. Use `--local` or `--gi
 
 ### `-l <LOCAL>`
 
-Specifies that the dependency to be added is a local program or library located at path `<LOCAL>`. This can be the root directory for a Leo project, the root directory for a Leo library, or a path directly to an already compiled `.aleo` file.
+Specifies a local program or library dependency at `<LOCAL>`. The path can be a Leo project root, a Leo library root, or a compiled `.aleo` file.
 
 ### `--network`
 
 ### `-n`
 
 Specifies that the dependency to be added is a remote program currently deployed onchain. The network that it will be pulled from will be the same as the one specified in by the `NETWORK` variable in `.env`
+
+### `--endpoint <ENDPOINT>`
+
+Use this option to specify the endpoint that Leo uses to verify a network dependency. This option overrides the `ENDPOINT` environment variable.
+
+### `--network-retries <N>`
+
+Use this option to specify how many times Leo retries a network request. This option overrides the `NETWORK_RETRIES` environment variable. The default value is `2`.
 
 ### `--workspace`
 
