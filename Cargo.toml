@@ -78,10 +78,10 @@ sha2               = "0.11"
 signal-hook        = { version = "0.4", features = [ "iterator" ] }
 similar            = "3.2"
 # Enable custom consensus heights and proof targets for the local devnode.
-snarkvm            = { version = "5.0.0", features = [ "dev-network", "dev_skip_checks" ] }
+snarkvm            = { git = "https://github.com/henrikkv/snarkVM", branch = "leo-bindings", features = [ "dev-network", "dev_skip_checks" ] }
 # Wasm builds use smaller snarkVM subsets to avoid native-only ledger and package code.
-snarkvm-console = { version = "5.0.0", default-features = false, features = [ "account", "program", "types", "dev_skip_checks", "dev-network", "wasm" ] }
-snarkvm-synthesizer-program = { version = "5.0.0" }
+snarkvm-console = { git = "https://github.com/henrikkv/snarkVM", branch = "leo-bindings", default-features = false, features = [ "account", "program", "types", "dev_skip_checks", "dev-network", "wasm" ] }
+snarkvm-synthesizer-program = { git = "https://github.com/henrikkv/snarkVM", branch = "leo-bindings" }
 sys-info           = "0.9"
 tempfile           = "3.27"
 thiserror          = "2.0"
