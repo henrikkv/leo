@@ -24,6 +24,16 @@ use std::{
 const CODE_PREFIX: &str = "PAK";
 const CODE_MASK: i32 = 5000;
 
+pub(crate) fn invalid_lock_file(path: impl Display, reason: impl Display) -> Backtraced {
+    Backtraced::error(CODE_PREFIX, CODE_MASK + 84, format!("invalid lock file at `{path}`: {reason}"))
+        .with_help("Restore a valid lock file from version control.")
+}
+
+pub(crate) fn untrusted_network_program(name: impl Display, reason: impl Display) -> Backtraced {
+    Backtraced::error(CODE_PREFIX, CODE_MASK + 85, format!("cannot trust network program `{name}`: {reason}"))
+        .with_help("Check the configured endpoint and cached program. To change a dependency edition, run `leo add` with `--edition`; do not replace its checksum to bypass verification.")
+}
+
 pub(crate) fn io_error_gitignore_file(error: impl ErrorArg) -> Backtraced {
     Backtraced::error(CODE_PREFIX, CODE_MASK + 16, format!("failed to write `.gitignore`: {error}"))
         .with_help("Verify the package directory is writable.")
@@ -87,7 +97,7 @@ pub(crate) fn conflicting_manifest(expected_name: impl Display, manifest_name: i
 
 pub(crate) fn invalid_network_name(name: impl Display) -> Backtraced {
     Backtraced::error(CODE_PREFIX, CODE_MASK + 56, format!("invalid network name `{name}` in `program.json`"))
-        .with_help("Valid network names are `testnet`, `mainnet`, and `canary`.")
+        .with_help("Valid network names are `testnet` and `mainnet`.")
 }
 
 pub(crate) fn invalid_manifest_dependency(dep_name: impl Display, reason: impl Display) -> Backtraced {

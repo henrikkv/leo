@@ -44,6 +44,8 @@ use snarkvm::{
 };
 use visitor::*;
 
+const CONSTRUCTOR_END_LABEL: &str = "end_constructor";
+
 /// The structured output of code generation, before serialization.
 #[derive(Default)]
 pub struct GeneratedPrograms {
@@ -64,13 +66,26 @@ impl GeneratedPrograms {
     }
 
     /// Returns mutable references to all statement lists across all functions/closures/finalizes/constructors.
-    pub fn for_each_statement_list(&mut self, mut f: impl FnMut(&mut Vec<AleoStmt>, usize)) {
+    pub fn for_each_statement_list(&mut self, mut f: impl FnMut(&mut Vec<AleoStmt>, usize, bool)) {
         for (_, program) in &mut self.imports {
             program.for_each_statement_list(&mut f);
         }
         if let Some(primary) = &mut self.primary {
             primary.for_each_statement_list(&mut f);
         }
+    }
+}
+
+/// Returns the Aleo struct identifier for a source ABI path. Library types are inlined into the program.
+pub fn abi_struct_identifier(owner: &str, path: &[String]) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    if owner.ends_with(".aleo") {
+        CodeGeneratingVisitor::legalize_path(path)
+    } else {
+        let qualified = std::iter::once(owner).chain(path.iter().map(String::as_str)).collect::<Vec<_>>();
+        CodeGeneratingVisitor::legalize_path(&qualified)
     }
 }
 
@@ -89,6 +104,7 @@ impl Pass for CodeGenerating {
             current_function: None,
             variable_mapping: Default::default(),
             composite_mapping: Default::default(),
+            interface_type_uses: Default::default(),
             global_mapping: Default::default(),
             variant: None,
             program: match &state.ast {
@@ -104,7 +120,13 @@ impl Pass for CodeGenerating {
             internal_record_inputs: Default::default(),
         };
 
-        Ok(visitor.visit_package())
+        let generated = visitor.visit_package();
+
+        // Code generation reports some errors, such as exceeding snarkVM's write limit, to the handler and keeps
+        // going. Fail here, so that bytecode snarkVM would reject is never returned.
+        state.handler.last_err()?;
+
+        Ok(generated)
     }
 }
 
@@ -121,28 +143,29 @@ pub struct AleoProgram {
 impl AleoProgram {
     /// Calls `f` for each statement list in the program (closures, functions, finalizes, constructor).
     /// The second argument to `f` is the number of input registers for that function.
-    pub fn for_each_statement_list(&mut self, f: &mut impl FnMut(&mut Vec<AleoStmt>, usize)) {
+    /// The third is whether snarkVM requires the body to have at least one instruction besides outputs.
+    pub fn for_each_statement_list(&mut self, f: &mut impl FnMut(&mut Vec<AleoStmt>, usize, bool)) {
         for functional in &mut self.functions {
             match functional {
                 AleoFunctional::Closure(c) => {
-                    f(&mut c.statements, c.inputs.len());
+                    f(&mut c.statements, c.inputs.len(), true);
                 }
                 AleoFunctional::Function(fun) => {
-                    f(&mut fun.statements, fun.inputs.len());
+                    f(&mut fun.statements, fun.inputs.len(), false);
                     if let Some(fin) = &mut fun.finalize {
-                        f(&mut fin.statements, fin.inputs.len());
+                        f(&mut fin.statements, fin.inputs.len(), true);
                     }
                 }
                 AleoFunctional::Finalize(fin) => {
-                    f(&mut fin.statements, fin.inputs.len());
+                    f(&mut fin.statements, fin.inputs.len(), true);
                 }
                 AleoFunctional::View(v) => {
-                    f(&mut v.statements, v.inputs.len());
+                    f(&mut v.statements, v.inputs.len(), false);
                 }
             }
         }
         if let Some(constructor) = &mut self.constructor {
-            f(&mut constructor.statements, 0);
+            f(&mut constructor.statements, 0, true);
         }
     }
 }
@@ -420,6 +443,9 @@ pub enum AleoExpr {
     ArrayAccess(Box<AleoExpr>, Box<AleoExpr>),
     MemberAccess(Box<AleoExpr>, String),
     RawName(String),
+    Checksum(String),
+    Generator,
+    GeneratorPowers,
     // Literals
     Address(String),
     Identifier(String),
@@ -440,6 +466,13 @@ pub enum AleoExpr {
     I64(i64),
     I128(i128),
 }
+impl AleoExpr {
+    pub(crate) fn is_generator_operand(&self) -> bool {
+        matches!(self, Self::Generator)
+            || matches!(self, Self::ArrayAccess(base, _) if matches!(**base, Self::GeneratorPowers))
+    }
+}
+
 impl Display for AleoExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -447,7 +480,9 @@ impl Display for AleoExpr {
             Self::Tuple(regs) => write!(f, "{}", regs.iter().map(|reg| reg.to_string()).join(" ")),
             Self::ArrayAccess(array, index) => write!(f, "{array}[{index}]"),
             Self::MemberAccess(comp, member) => write!(f, "{comp}.{member}"),
-            Self::RawName(n) => write!(f, "{n}"),
+            Self::RawName(n) | Self::Checksum(n) => write!(f, "{n}"),
+            Self::Generator => write!(f, "aleo::GENERATOR"),
+            Self::GeneratorPowers => write!(f, "aleo::GENERATOR_POWERS"),
             // Literals
             Self::Identifier(val) => write!(f, "'{val}'"),
             Self::Address(val) => write!(f, "{val}"),

@@ -22,7 +22,7 @@ use leo_errors::Label;
 use leo_span::{Symbol, sym};
 
 use itertools::Itertools;
-use snarkvm::prelude::{CanaryV0, MainnetV0, TestnetV0};
+use snarkvm::prelude::{MainnetV0, TestnetV0};
 use std::collections::{BTreeMap, HashMap};
 
 /// Recursively walks a member type and adds a composite-dependency edge from
@@ -101,7 +101,7 @@ impl UnitVisitor for TypeCheckingVisitor<'_> {
         // Check if any record name is a prefix for another record name. We don't really collect all possible prefixes
         // here but only adjacent ones. That is, if we have records `Foo`, `FooBar`, and `FooBarBaz`, we only emit
         // errors for `Foo/FooBar` and for `FooBar/FooBarBaz` but not for `Foo/FooBarBaz`.
-        for ((prev_name, _), (curr_name, curr_span)) in record_info.iter().tuple_windows() {
+        for [(prev_name, _), (curr_name, curr_span)] in record_info.iter().array_windows::<2>() {
             if curr_name.starts_with(prev_name) {
                 self.state.handler.emit_err(crate::errors::type_checker::record_prefixed_by_other_record(
                     curr_name, prev_name, *curr_span,
@@ -652,7 +652,6 @@ impl UnitVisitor for TypeCheckingVisitor<'_> {
         // Get the upgrade variant.
         // Note, `get_upgrade_variant` will return an error if the constructor is not well-formed.
         let result = match self.state.network {
-            NetworkName::CanaryV0 => constructor.get_upgrade_variant::<CanaryV0>(),
             NetworkName::TestnetV0 => constructor.get_upgrade_variant::<TestnetV0>(),
             NetworkName::MainnetV0 => constructor.get_upgrade_variant::<MainnetV0>(),
         };

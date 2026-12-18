@@ -25,6 +25,7 @@
 //! - **Dead register elimination**: removes pure instructions whose destination register is never read.
 //! - **Consecutive cast folding**: merges adjacent casts through the same intermediate register.
 //! - **Register renumbering**: compacts register indices after instruction removal.
+//! - **Empty body padding**: adds a dummy assert to a body left without the instruction it needs.
 
 use crate::{AleoExpr, AleoReg, AleoStmt, AleoType, CompiledPrograms, GeneratedPrograms, Pass};
 
@@ -41,12 +42,15 @@ impl Pass for PeepholeOptimizing {
     const NAME: &str = "PeepholeOptimizing";
 
     fn do_pass(mut input: Self::Input, _state: &mut crate::CompilerState) -> Result<Self::Output> {
-        input.for_each_statement_list(|stmts, num_inputs| {
+        input.for_each_statement_list(|stmts, num_inputs, needs_instruction| {
             fold_identity_operations(stmts);
             eliminate_trivial_asserts(stmts);
             eliminate_dead_registers(stmts);
             fold_consecutive_casts(stmts);
             renumber_registers(stmts, num_inputs);
+            if needs_instruction {
+                pad_empty_body(stmts);
+            }
         });
         Ok(input.into_compiled())
     }
@@ -103,6 +107,9 @@ fn is_literal(expr: &AleoExpr) -> bool {
             | AleoExpr::ArrayAccess(_, _)
             | AleoExpr::MemberAccess(_, _)
             | AleoExpr::RawName(_)
+            | AleoExpr::Checksum(_)
+            | AleoExpr::Generator
+            | AleoExpr::GeneratorPowers
     )
 }
 
@@ -379,6 +386,10 @@ fn fold_identity_operations(stmts: &mut Vec<AleoStmt>) {
         if let Some((dst, value)) = try_identity(stmt) {
             // Resolve the alias target transitively — clone only here.
             let resolved = resolve_alias(value, &aliases);
+            // An aggregate cast may need this register even when the operation is an identity.
+            if resolved.is_generator_operand() {
+                continue;
+            }
             aliases.insert(dst.clone(), resolved);
             to_remove.push(i);
         }
@@ -1090,5 +1101,14 @@ fn renumber_registers(stmts: &mut [AleoStmt], num_inputs: usize) {
                 remap_reg(d, &mapping);
             }
         }
+    }
+}
+
+// Empty body padding
+
+/// Codegen already pads bodies that start out empty; this covers those emptied by the steps above.
+fn pad_empty_body(stmts: &mut Vec<AleoStmt>) {
+    if stmts.iter().all(|s| matches!(s, AleoStmt::Output(..))) {
+        stmts.insert(0, AleoStmt::AssertEq(AleoExpr::Bool(true), AleoExpr::Bool(true)));
     }
 }

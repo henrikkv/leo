@@ -44,8 +44,8 @@ Run these commands from the repository root:
 
 ```bash
 # Apply safe fixes. Then, verify that no errors remain.
-npx markdownlint-cli@0.47.0 --config .markdownlint.yaml --fix 'documentation/**/*.md'
-npx markdownlint-cli@0.47.0 --config .markdownlint.yaml 'documentation/**/*.md'
+npx markdownlint-cli@0.50.1 --config .markdownlint.yaml --fix 'documentation/**/*.md'
+npx markdownlint-cli@0.50.1 --config .markdownlint.yaml 'documentation/**/*.md'
 
 # Compile each code snippet. Use `leo test` when a snippet has a tests/ directory.
 for d in $(find documentation/code_snippets -name program.json -not -path '*/build/*' | xargs -n1 dirname); do
@@ -57,4 +57,4 @@ for d in $(find documentation/code_snippets -name program.json -not -path '*/bui
 done
 ```
 
-CI runs the `docs-lint` and `build-doc-code-snippets` checks.
+GitHub Actions checks Markdown and links in the `docs-lint` job. The `build-doc-code-snippets` job builds each code snippet and runs its tests when a `tests/` directory exists.

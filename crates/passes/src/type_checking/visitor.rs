@@ -723,11 +723,6 @@ impl TypeCheckingVisitor<'_> {
                             &struct_not_supported,
                             &struct_not_supported,
                         ),
-                        NetworkName::CanaryV0 => input_type.size_in_bits::<CanaryV0, _, _>(
-                            variant.is_raw(),
-                            &struct_not_supported,
-                            &struct_not_supported,
-                        ),
                     };
                     if let Ok(size_in_bits) = size_in_bits {
                         // Check that the size in bits is a multiple of 8.
@@ -879,11 +874,6 @@ impl TypeCheckingVisitor<'_> {
                             &struct_not_supported,
                         ),
                         NetworkName::MainnetV0 => input_type.size_in_bits::<MainnetV0, _, _>(
-                            variant.is_raw(),
-                            &struct_not_supported,
-                            &struct_not_supported,
-                        ),
-                        NetworkName::CanaryV0 => input_type.size_in_bits::<CanaryV0, _, _>(
                             variant.is_raw(),
                             &struct_not_supported,
                             &struct_not_supported,
@@ -1562,9 +1552,6 @@ impl TypeCheckingVisitor<'_> {
                     NetworkName::MainnetV0 => {
                         input_type.size_in_bits::<MainnetV0, _, _>(is_raw, &struct_not_supported, &struct_not_supported)
                     }
-                    NetworkName::CanaryV0 => {
-                        input_type.size_in_bits::<CanaryV0, _, _>(is_raw, &struct_not_supported, &struct_not_supported)
-                    }
                 };
 
                 if let Ok(size_in_bits) = size_in_bits {
@@ -1607,9 +1594,6 @@ impl TypeCheckingVisitor<'_> {
                     }
                     NetworkName::MainnetV0 => {
                         type_.size_in_bits::<MainnetV0, _, _>(is_raw, &struct_not_supported, &struct_not_supported)
-                    }
-                    NetworkName::CanaryV0 => {
-                        type_.size_in_bits::<CanaryV0, _, _>(is_raw, &struct_not_supported, &struct_not_supported)
                     }
                 };
 
@@ -1707,7 +1691,7 @@ impl TypeCheckingVisitor<'_> {
     }
 
     /// Validates scope restrictions shared by all dynamic call variants (both intrinsic and Interface@() syntax).
-    /// Dynamic calls must be in an entry point, not in a final block, and not in a conditional.
+    /// Dynamic calls must be unconditional and occur in an entry point outside final blocks.
     pub fn validate_dynamic_call_scope(&mut self, span: Span) {
         match self.scope_state.variant.unwrap() {
             Variant::Finalize => {
@@ -1727,7 +1711,7 @@ impl TypeCheckingVisitor<'_> {
         if self.async_block_id.is_some() {
             self.emit_err(crate::errors::type_checker::dynamic_call_not_allowed_here("a final block", span));
         }
-        if self.scope_state.is_conditional {
+        if self.scope_state.is_conditional || self.scope_state.has_conditional_return {
             self.emit_err(crate::errors::type_checker::dynamic_call_in_conditional(span));
         }
     }
@@ -2231,33 +2215,32 @@ impl TypeCheckingVisitor<'_> {
     }
 
     pub fn contains_optional_type(&mut self, ty: &TypeKind) -> bool {
-        let mut visited_paths = IndexSet::<Vec<Symbol>>::new();
-        self.contains_optional_type_inner(ty, &mut visited_paths)
+        let mut visited_locations = IndexSet::<Location>::new();
+        self.contains_optional_type_inner(ty, &mut visited_locations)
     }
 
-    fn contains_optional_type_inner(&mut self, ty: &TypeKind, visited_paths: &mut IndexSet<Vec<Symbol>>) -> bool {
+    fn contains_optional_type_inner(&mut self, ty: &TypeKind, visited_locations: &mut IndexSet<Location>) -> bool {
         match ty {
             TypeKind::Optional(_) => true,
 
             TypeKind::Tuple(tuple) => {
-                tuple.elements.iter().any(|e| self.contains_optional_type_inner(e, visited_paths))
+                tuple.elements.iter().any(|e| self.contains_optional_type_inner(e, visited_locations))
             }
 
-            TypeKind::Array(array) => self.contains_optional_type_inner(&array.element_type, visited_paths),
+            TypeKind::Array(array) => self.contains_optional_type_inner(&array.element_type, visited_locations),
 
             TypeKind::Composite(composite_type) => {
                 let composite_location = composite_type.path.expect_global_location();
 
-                // Prevent revisiting the same type
-                // TODO: store locations here not just paths. Pending external structs.
-                if !visited_paths.insert(composite_location.path.clone()) {
+                // Prevent revisiting the same type.
+                if !visited_locations.insert(composite_location.clone()) {
                     return false;
                 }
 
                 if let Some(comp) = self.lookup_composite(composite_location) {
                     comp.members
                         .iter()
-                        .any(|Member { type_, .. }| self.contains_optional_type_inner(type_.kind(), visited_paths))
+                        .any(|Member { type_, .. }| self.contains_optional_type_inner(type_.kind(), visited_locations))
                 } else {
                     false
                 }
@@ -2403,7 +2386,7 @@ impl TypeCheckingVisitor<'_> {
             }
 
             // Check that the type of the input parameter does not contain an optional.
-            if self.contains_optional_type(table_type) && matches!(function.variant, Variant::EntryPoint) {
+            if self.contains_optional_type(table_type) && function.variant.is_externally_callable() {
                 self.emit_err(crate::errors::type_checker::function_cannot_take_option_as_input(
                     input.identifier,
                     table_type,
@@ -2525,10 +2508,8 @@ impl TypeCheckingVisitor<'_> {
                 self.emit_err(crate::errors::type_checker::nested_tuple_type(function_output.span))
             }
 
-            // Check that the type of the input parameter does not contain an optional.
-            if self.contains_optional_type(function_output.type_.kind())
-                && matches!(function.variant, Variant::EntryPoint)
-            {
+            // Check that the output type does not contain an optional.
+            if self.contains_optional_type(function_output.type_.kind()) && function.variant.is_externally_callable() {
                 self.emit_err(crate::errors::type_checker::function_cannot_return_option_as_output(
                     function_output.type_.kind(),
                     function_output.span(),
@@ -2651,14 +2632,23 @@ impl TypeCheckingVisitor<'_> {
     }
 
     /// Replaces interface record types with `TypeKind::DynRecord`. Only recurses into tuples — records cannot be nested inside structs or arrays.
-    pub fn replace_records_with_dyn_record(&mut self, ty: &TypeKind, interface: &Interface) -> TypeKind {
+    pub fn replace_records_with_dyn_record(
+        &mut self,
+        ty: &TypeKind,
+        interface_location: &Location,
+        interface: &Interface,
+    ) -> TypeKind {
         match ty {
             TypeKind::DynRecord => TypeKind::DynRecord,
             TypeKind::Tuple(tuple) => TypeKind::Tuple(TupleType::new(
-                tuple.elements().iter().map(|t| self.replace_records_with_dyn_record(t, interface)).collect(),
+                tuple
+                    .elements()
+                    .iter()
+                    .map(|element| self.replace_records_with_dyn_record(element, interface_location, interface))
+                    .collect(),
             )),
             other => {
-                if interface.is_record_type(other) {
+                if interface.is_record_type_at(other, interface_location) {
                     TypeKind::DynRecord
                 } else {
                     other.clone()
@@ -3009,6 +2999,7 @@ impl TypeCheckingVisitor<'_> {
     pub fn check_dynamic_function_call(
         &mut self,
         input: &DynamicOpExpression,
+        interface_location: &Location,
         interface: &Interface,
         expected: &Option<TypeKind>,
     ) -> TypeKind {
@@ -3043,7 +3034,7 @@ impl TypeCheckingVisitor<'_> {
         // Check argument types. Record-typed parameters require `dyn record` at the call site.
         for (expected_input, argument) in func_proto.input.iter().zip(arguments.iter()) {
             let proto_type = expected_input.type_().kind().clone();
-            if interface.is_record_type(&proto_type) {
+            if interface.is_record_type_at(&proto_type, interface_location) {
                 // Visit without an expected type so only the explicit error below fires.
                 let actual_type = self.visit_expression(argument, &None);
                 if !matches!(actual_type, TypeKind::DynRecord | TypeKind::Err) {
@@ -3058,7 +3049,7 @@ impl TypeCheckingVisitor<'_> {
         }
 
         // Replace interface record types in the output with `dyn record`, then check for futures.
-        let output_type = self.replace_records_with_dyn_record(&func_proto.output_type, interface);
+        let output_type = self.replace_records_with_dyn_record(&func_proto.output_type, interface_location, interface);
         let contains_future = match &output_type {
             TypeKind::Future(..) => true,
             TypeKind::Tuple(tuple) => tuple.elements().iter().any(|t| matches!(t, TypeKind::Future(..))),

@@ -20,7 +20,7 @@ use leo_ast::{AleoProgram, DiGraph, DiGraphError, NetworkName};
 use leo_errors::LeoError;
 
 use snarkvm::{
-    prelude::{CanaryV0, MainnetV0, Network, Process as SvmProcess, TestnetV0},
+    prelude::{MainnetV0, Network, Process as SvmProcess, TestnetV0},
     synthesizer::program::Program as SvmProgram,
 };
 
@@ -38,7 +38,7 @@ pub struct LeoAbi {
     #[clap(value_name = "FILE")]
     file: PathBuf,
 
-    /// Network for parsing (mainnet, testnet, canary).
+    /// Network for parsing (mainnet or testnet).
     #[clap(long, short, default_value = "testnet")]
     network: NetworkName,
 
@@ -95,16 +95,7 @@ impl Command for LeoAbi {
         let content = std::fs::read_to_string(&self.file).map_err(crate::errors::cli_io_error)?;
         let file_name = self.file.file_name().and_then(|s| s.to_str()).unwrap_or("unknown");
 
-        let imports_dir = self.imports_dir.clone().or_else(|| {
-            let parent = self.file.parent()?;
-            // Per-unit layout: file at `<root>/<unit>/<unit>.aleo` — use `<root>`.
-            if parent.file_name() == self.file.file_stem() {
-                return parent.parent().map(Path::to_path_buf);
-            }
-            // Legacy: sibling `imports/`.
-            let legacy = parent.join("imports");
-            legacy.is_dir().then_some(legacy)
-        });
+        let imports_dir = self.imports_dir.clone().or_else(|| leo_package::default_aleo_imports_directory(&self.file));
 
         // `Process::add_program` is contextual, so dependencies must be loaded in topological order before the main
         // program.
@@ -121,8 +112,11 @@ impl Command for LeoAbi {
 
         // Satisfies mode: check the input's interface against a JSON ABI standard rather than printing its ABI.
         if let Some(standard) = &self.satisfies {
-            let standard_abi = load_standard_abi(standard)?;
-            let problems = leo_abi::compatibility::check_compatibility(&main_abi, &standard_abi);
+            let mut standard_abi = load_standard_abi(standard)?;
+            let problems = match lower_composite_layouts(&mut standard_abi) {
+                Ok(()) => leo_abi::compatibility::check_compatibility(&main_abi, &standard_abi),
+                Err(problem) => vec![problem],
+            };
             return report_compatibility(&problems, &main_abi.program, &standard_abi.program, self.output.as_deref());
         }
 
@@ -136,6 +130,100 @@ impl Command for LeoAbi {
 
         Ok(())
     }
+}
+
+/// Converts source struct paths and composite fields to their bytecode representation.
+fn lower_composite_layouts(standard: &mut leo_abi::Program) -> Result<(), String> {
+    use leo_abi::{FunctionInput, FunctionOutput, Plaintext, StorageType};
+
+    fn lower_path(path: &mut leo_abi::Path, owner: &str) {
+        if let Some(name) = leo_compiler::abi_struct_identifier(owner, path)
+            && (path.len() != 1 || path[0] != name)
+        {
+            *path = vec![name];
+        }
+    }
+
+    leo_abi::compatibility::omit_empty_fields(standard);
+    let holder = &standard.program;
+    let definitions: std::collections::HashSet<_> = standard.structs.iter().map(|s| s.path.clone()).collect();
+    let lower_type = |mut ty: &mut Plaintext| loop {
+        match ty {
+            Plaintext::Struct(reference) => {
+                let owner = reference.program.as_deref().unwrap_or(holder);
+                let is_library = !owner.ends_with(".aleo");
+                // Qualified library references can include the owner in both the path and the program field.
+                // A local declaration's path is relative, even for a module named after its library.
+                if is_library
+                    && reference.path.len() > 1
+                    && reference.path[0] == owner
+                    && (owner != holder || !definitions.contains(&reference.path))
+                {
+                    reference.path.remove(0);
+                }
+                // Check the fields of each inlined type against a definition owned by this standard.
+                if is_library && (owner != holder || !definitions.contains(&reference.path)) {
+                    return Err(format!(
+                        "standard lacks the definition of library struct `{owner}::{}`",
+                        reference.path.join("::")
+                    ));
+                }
+                lower_path(&mut reference.path, owner);
+                if is_library {
+                    reference.program = None;
+                }
+                break Ok(());
+            }
+            Plaintext::Array(array) => ty = &mut array.element,
+            Plaintext::Optional(optional) => ty = &mut optional.0,
+            Plaintext::Primitive(_) => break Ok(()),
+        }
+    };
+
+    for s in &mut standard.structs {
+        lower_path(&mut s.path, holder);
+        for field in &mut s.fields {
+            lower_type(&mut field.ty)?;
+        }
+    }
+    for r in &mut standard.records {
+        // Bytecode places the owner first and preserves the order of the remaining fields.
+        if let Some(index) = r.fields.iter().position(|field| field.name == "owner") {
+            r.fields[..=index].rotate_right(1);
+        }
+        for field in &mut r.fields {
+            lower_type(&mut field.ty)?;
+        }
+    }
+    for m in &mut standard.mappings {
+        lower_type(&mut m.key)?;
+        lower_type(&mut m.value)?;
+    }
+    for variable in &mut standard.storage_variables {
+        let mut ty = &mut variable.ty;
+        loop {
+            match ty {
+                StorageType::Vector(inner) => ty = inner,
+                StorageType::Plaintext(plaintext) => {
+                    lower_type(plaintext)?;
+                    break;
+                }
+            }
+        }
+    }
+    for f in standard.functions.iter_mut().chain(&mut standard.views) {
+        for input in &mut f.inputs {
+            if let FunctionInput::Plaintext { ty, .. } = input {
+                lower_type(ty)?;
+            }
+        }
+        for output in &mut f.outputs {
+            if let FunctionOutput::Plaintext { ty, .. } = output {
+                lower_type(ty)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Loads the ABI of an interface standard for the satisfies check from a JSON file (any `.json`
@@ -235,7 +323,6 @@ fn disassemble_with_imports(
     match network {
         NetworkName::MainnetV0 => disassemble_with_imports_typed::<MainnetV0>(name, bytecode, imports_dir),
         NetworkName::TestnetV0 => disassemble_with_imports_typed::<TestnetV0>(name, bytecode, imports_dir),
-        NetworkName::CanaryV0 => disassemble_with_imports_typed::<CanaryV0>(name, bytecode, imports_dir),
     }
 }
 
@@ -277,10 +364,7 @@ fn load_and_disassemble_imports<N: Network>(
         if parsed.contains_key(&name) {
             continue;
         }
-        // Try the per-unit layout (`<dir>/<bare>/<name>.aleo`) first, falling back to flat.
-        let bare = name.strip_suffix(".aleo").unwrap_or(&name);
-        let per_unit = imports_dir.join(bare).join(&name);
-        let path = if per_unit.exists() { per_unit } else { imports_dir.join(&name) };
+        let path = leo_package::aleo_import_path(imports_dir, &name);
         let text =
             std::fs::read_to_string(&path).map_err(|e| crate::errors::failed_to_read_import(path.display(), e))?;
         let imported = SvmProgram::<N>::from_str(&text)

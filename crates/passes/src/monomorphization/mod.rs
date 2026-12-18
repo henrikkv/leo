@@ -57,13 +57,12 @@
 //!    cross-program edges are interpreted from the callee's perspective.
 //! 4. **Carry through** external definitions the DFS did not reach (they are still needed for
 //!    stub assembly); drop current-program leftovers as dead code.
-//! 5. **Assemble stubs** from the now-populated `reconstructed_*` maps. `FromLeo` stubs are
-//!    rebuilt directly; `FromLibrary` stubs are reconstructed so their items pick up any
-//!    monomorphized composite references.
+//! 5. **Reconstruct constructors** in the current program and every `FromLeo` stub. Keep generic
+//!    functions available until all constructors have their specializations.
 //! 6. **Prune originals**: an original generic is removed once every call to it has been
 //!    rewritten to a specialization. If unresolved calls remain, the original is kept so
 //!    subsequent runs of this pass (inside the `ConstPropUnrollAndMorphing` fixed-point loop)
-//!    can finish the job.
+//!    can finish the job. Then assemble all scopes, modules, and stubs from the reconstructed maps.
 
 use crate::Pass;
 
@@ -80,6 +79,8 @@ use visitor::*;
 
 #[derive(Debug)]
 pub struct MonomorphizationOutput {
+    /// Template names that older compilers emitted for root library interfaces.
+    pub legacy_interface_structs: indexmap::IndexSet<leo_ast::Location>,
     /// If we encountered calls to const generic functions that were not resolved, keep track of them in this vector
     pub unresolved_calls: Vec<leo_ast::CallExpression>,
     /// If we encountered const generic composite expressions that were not resolved, keep track of them in this vector
@@ -104,6 +105,8 @@ impl Pass for Monomorphization {
         let mut visitor = MonomorphizationVisitor {
             state,
             program: Symbol::intern(""),
+            in_library_root_interface: false,
+            legacy_interface_structs: Default::default(),
             reconstructed_functions: indexmap::IndexMap::new(),
             function_map: indexmap::IndexMap::new(),
             composite_map: indexmap::IndexMap::new(),
@@ -124,6 +127,7 @@ impl Pass for Monomorphization {
         visitor.state.ast = ast;
 
         Ok(MonomorphizationOutput {
+            legacy_interface_structs: visitor.legacy_interface_structs,
             unresolved_calls: visitor.unresolved_calls,
             unresolved_composite_exprs: visitor.unresolved_composite_exprs,
             unresolved_composite_types: visitor.unresolved_composite_types,

@@ -855,7 +855,7 @@ pub(crate) fn function_cannot_take_option_as_input(name: impl Display, ty: impl 
         format!("the input `{name}` has type `{ty}`, which is or contains an optional"),
         span,
     )
-    .with_help("Inputs to entry point fns cannot be optional. Move the optionality outside the call site.")
+    .with_help("Inputs to entry point fns and view fns cannot be optional. Move the optionality outside the call site.")
 }
 
 pub(crate) fn function_cannot_return_option_as_output(ty: impl Display, span: Span) -> Formatted {
@@ -865,7 +865,9 @@ pub(crate) fn function_cannot_return_option_as_output(ty: impl Display, span: Sp
         format!("this function has output type `{ty}`, which is or contains an optional"),
         span,
     )
-    .with_help("Outputs of entry point fns cannot be optional. Move the optionality outside the call site.")
+    .with_help(
+        "Outputs of entry point fns and view fns cannot be optional. Move the optionality outside the call site.",
+    )
 }
 
 pub(crate) fn invalid_storage_type(type_: impl Display, span: Span) -> Formatted {
@@ -1037,8 +1039,9 @@ pub(crate) fn dynamic_call_input_type_count_mismatch(
 }
 
 pub(crate) fn dynamic_call_in_conditional(span: Span) -> Formatted {
-    Formatted::error(CODE_PREFIX, CODE_MASK + 184, "dynamic calls cannot be used inside a conditional branch", span)
-        .with_help("Move the dynamic call outside the surrounding `if`/`else` block.")
+    Formatted::error(CODE_PREFIX, CODE_MASK + 184, "dynamic calls cannot depend on a condition", span).with_help(
+        "If the call must run on every path, make it before the condition. Otherwise, use a separate entry point for the path that needs the call.",
+    )
 }
 
 pub(crate) fn dynamic_call_constant_not_allowed(span: Span) -> Formatted {
@@ -1146,6 +1149,16 @@ pub(crate) fn external_final_fn_writes_state(function: impl Display, span: Span)
         span,
     )
     .with_help("Call a transition in that program instead, or make the `final fn` read-only.")
+}
+
+pub(crate) fn external_call_in_conditional(span: Span) -> Formatted {
+    Formatted::error(CODE_PREFIX, CODE_MASK + 198, "external entry calls cannot depend on a condition", span)
+        .with_note(
+            "An external entry call compiles to an unconditional AVM `call` and would execute even on paths that skip the call in Leo.",
+        )
+        .with_help(
+            "If the call must run on every path, make it before the condition. Otherwise, use a separate entry point for the path that needs the call.",
+        )
 }
 
 // TypeCheckerWarning builder functions

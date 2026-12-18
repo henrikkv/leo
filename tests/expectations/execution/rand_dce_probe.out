@@ -38,39 +38,15 @@ status: accepted
 {
   "transitions": [
     {
-      "id": "au1ms43fx798tahf5v720765pw8ejw2fk9j5vpec0elypz47salj5yskz0rzl",
+      "id": "au1vk9p4hxkwjuhnrd0pwfg5xzzjxs9jq5l8488qce5uneptuk3m5ys6kkhpe",
       "program": "rand_dce_probe.aleo",
       "function": "with_unused",
       "inputs": [],
       "outputs": [
         {
           "type": "future",
-          "id": "7697780076382579256145891948629139661605398572284117158196320028183812704968field",
+          "id": "4493789635199358297772854531013456530579171053409038981970454111579733627204field",
           "value": "{\n  program_id: rand_dce_probe.aleo,\n  function_name: with_unused,\n  arguments: []\n}"
-        }
-      ],
-      "tpk": "3256986641315924133655530015687678735831559388471737225698436245950995037740group",
-      "tcm": "3406137919535126013844830958076004261446656951664079810834500549651725886713field",
-      "scm": "7184055527962155786228196167771969302957365552167897785078096058766876461670field"
-    }
-  ],
-  "global_state_root": "sr1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq6gk0xu"
-}
-
-verified: true
-status: accepted
-{
-  "transitions": [
-    {
-      "id": "au1k5vwnk90xrqlsl2n2lgwdhp77w32nry9dvf29gtl43enh2lf6szqem98pg",
-      "program": "rand_dce_probe.aleo",
-      "function": "without_unused",
-      "inputs": [],
-      "outputs": [
-        {
-          "type": "future",
-          "id": "5387912523940082339757051396436174136119913954539889265207779810853123071083field",
-          "value": "{\n  program_id: rand_dce_probe.aleo,\n  function_name: without_unused,\n  arguments: []\n}"
         }
       ],
       "tpk": "59517101639069244690218806718172759817774084448733030979634609300207556343group",
@@ -86,20 +62,44 @@ status: accepted
 {
   "transitions": [
     {
-      "id": "au1xpqq8dtpptwc3mwr8gpyc9n03dleqh2zhvc74q7evfl8u6q4cqrswj90gv",
+      "id": "au16szszkvy45qj05em24065maa3ets88ja5tc82ut7980sk4yh9qgq6fxqdm",
+      "program": "rand_dce_probe.aleo",
+      "function": "without_unused",
+      "inputs": [],
+      "outputs": [
+        {
+          "type": "future",
+          "id": "4768319014552751374679734585199759311796186308748634063725881546746407313577field",
+          "value": "{\n  program_id: rand_dce_probe.aleo,\n  function_name: without_unused,\n  arguments: []\n}"
+        }
+      ],
+      "tpk": "2753374030312161871450361392031928722826287503339781494984117079966387459367group",
+      "tcm": "6809153655920260121602585521825097414660559397692049432875352307494719388413field",
+      "scm": "7473951525490561254990631822515526281415762788185587230110351869701223720015field"
+    }
+  ],
+  "global_state_root": "sr1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq6gk0xu"
+}
+
+verified: true
+status: accepted
+{
+  "transitions": [
+    {
+      "id": "au1ttlk6z2dhkr6vr2a7zdpa58an2ye4rw9cprxt3vslkw4vggtjvxqrgeqt6",
       "program": "rand_dce_probe.aleo",
       "function": "with_used",
       "inputs": [],
       "outputs": [
         {
           "type": "future",
-          "id": "1122219110804571175930330715064890687710985681594699334417839008567034049730field",
+          "id": "6831042936214098729614399252097437206608152610344772684659693156306209651801field",
           "value": "{\n  program_id: rand_dce_probe.aleo,\n  function_name: with_used,\n  arguments: []\n}"
         }
       ],
-      "tpk": "2753374030312161871450361392031928722826287503339781494984117079966387459367group",
-      "tcm": "6809153655920260121602585521825097414660559397692049432875352307494719388413field",
-      "scm": "7473951525490561254990631822515526281415762788185587230110351869701223720015field"
+      "tpk": "789770717831599564714991648052354773986823660818291815634627404001583047552group",
+      "tcm": "3538186387192713931437096468271593375872372449929395252153783611737422176848field",
+      "scm": "5370469273829144508805751149315482906871503310645405798391545449408782233446field"
     }
   ],
   "global_state_root": "sr1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq6gk0xu"

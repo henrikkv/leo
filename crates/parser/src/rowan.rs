@@ -746,6 +746,7 @@ impl<'a> ConversionContext<'a> {
             && let leo_ast::Expression::Literal(leo_ast::Literal {
                 variant:
                     leo_ast::LiteralVariant::Integer(_, ref mut string)
+                    | leo_ast::LiteralVariant::Unsuffixed(ref mut string)
                     | leo_ast::LiteralVariant::Field(ref mut string)
                     | leo_ast::LiteralVariant::Group(ref mut string)
                     | leo_ast::LiteralVariant::Scalar(ref mut string),
@@ -876,7 +877,7 @@ impl<'a> ConversionContext<'a> {
 
         // Collect arguments (remaining expression children)
         let arguments = children(node)
-            .skip(1)  // Skip the callee
+            .skip(1) // Skip the callee
             .filter(|n| n.kind().is_expression())
             .map(|n| self.to_expression(&n))
             .collect::<Result<Vec<_>>>()?;

@@ -1147,7 +1147,9 @@ impl AstVisitor for TypeCheckingVisitor<'_> {
 
         // Dispatch to the appropriate checker based on the kind of dynamic op.
         match &input.kind {
-            DynamicOpKind::Call { .. } => self.check_dynamic_function_call(input, &interface, expected),
+            DynamicOpKind::Call { .. } => {
+                self.check_dynamic_function_call(input, interface_location, &interface, expected)
+            }
             DynamicOpKind::Read { .. } => self.check_dynamic_read(input, &interface, expected),
             DynamicOpKind::Op { .. } => self.check_dynamic_mapping_op(input, &interface, expected),
         }
@@ -1262,6 +1264,16 @@ impl AstVisitor for TypeCheckingVisitor<'_> {
             )
         {
             self.emit_err(crate::errors::type_checker::external_final_fn_writes_state(&input.function, input.span));
+        }
+
+        // An external entry call compiles to an unconditional AVM `call`. Because flattening evaluates both
+        // branches (and fallthrough paths after a conditional early return) and only selects values with
+        // `ternary`, a guarded external call still executes and commits its effects even when not taken.
+        if func.variant.is_entry()
+            && callee_program != current_program
+            && (self.scope_state.is_conditional || self.scope_state.has_conditional_return)
+        {
+            self.emit_err(crate::errors::type_checker::external_call_in_conditional(input.span));
         }
 
         // Regular `fn`s are inlined into the caller's scope; if any transitively-called function
@@ -2612,6 +2624,7 @@ impl AstVisitor for TypeCheckingVisitor<'_> {
 
             let prior_has_return = core::mem::take(&mut slf.scope_state.has_return);
             let prior_has_finalize = core::mem::take(&mut slf.scope_state.has_called_finalize);
+            let prior_conditional_return = slf.scope_state.has_conditional_return;
 
             slf.visit_block(&input.block);
 
@@ -2629,6 +2642,8 @@ impl AstVisitor for TypeCheckingVisitor<'_> {
 
             slf.scope_state.has_return = prior_has_return;
             slf.scope_state.has_called_finalize = prior_has_finalize;
+            // A loop can have zero iterations. Type checking after unrolling sees the returns that remain.
+            slf.scope_state.has_conditional_return = prior_conditional_return;
         });
     }
 
@@ -2638,8 +2653,10 @@ impl AstVisitor for TypeCheckingVisitor<'_> {
         }
 
         if self.scope_state.is_constructor {
-            // It must return a unit value; nothing else to check.
-            if !matches!(input.expression, Expression::Unit(..)) {
+            if matches!(input.expression, Expression::Unit(..)) {
+                self.visit_expression(&input.expression, &Some(TypeKind::Unit));
+                self.scope_state.has_return = true;
+            } else {
                 self.emit_err(crate::errors::type_checker::constructor_can_only_return_unit(
                     &input.expression,
                     input.span,
@@ -2705,5 +2722,8 @@ impl AstVisitor for TypeCheckingVisitor<'_> {
         // Set the `has_return` flag after processing `input.expression` so that we don't error out
         // on something like `return async { .. }`.
         self.scope_state.has_return = true;
+        if self.scope_state.is_conditional {
+            self.scope_state.has_conditional_return = true;
+        }
     }
 }

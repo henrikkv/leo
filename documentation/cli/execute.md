@@ -86,7 +86,7 @@ Specifies the private key to use for the deployment. Overrides any `$PRIVATE_KEY
 
 ### `--network <NETWORK>`
 
-Specifies the network to deploy to. Overrides any `NETWORK` environment variable set manually or in a `.env` file. Valid network names are `testnet`, `mainnet`, and `canary`.
+Specifies the network to deploy to. Overrides any `NETWORK` environment variable set manually or in a `.env` file. Valid network names are `testnet` and `mainnet`.
 
 ### `--endpoint <ENDPOINT>`
 
@@ -203,7 +203,7 @@ Options:
 --build-tests
     Build tests along with the main program and dependencies.
 --no-cache
-    Don't use the dependency cache.
+    Download network dependencies again and verify locked checksums. Keep locked editions.
 --no-local
     Don't use the local source code.
 ```

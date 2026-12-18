@@ -31,7 +31,7 @@ use leo_span::{Symbol, sym};
 pub struct TransformVisitor<'a> {
     pub state: &'a mut CompilerState,
     /// Functions that should always be inlined.
-    pub always_inline: IndexSet<Vec<Symbol>>,
+    pub always_inline: IndexSet<Location>,
     /// A map of reconstructed functions, keyed by `Location` for O(1) lookup during inlining.
     pub reconstructed_functions: IndexMap<Location, Function>,
     /// The main program.
@@ -255,21 +255,20 @@ impl AstReconstructor for TransformVisitor<'_> {
 
         let call_count_ref = self.state.call_count.get_mut(function_location).expect("Guaranteed by type checking");
 
-        let has_no_inline_annotation = callee.annotations.iter().any(|a| a.identifier.name == sym::no_inline);
+        let no_inline = callee.annotations.iter().find(|a| a.identifier.name == sym::no_inline);
 
         // Mandatory inlining conditions
         let mandatory_cond = |cond: bool, msg: &str| -> bool {
-            if cond && has_no_inline_annotation {
-                self.state.handler.emit_warning(crate::errors::type_checker::no_inline_ignored(
-                    callee.identifier.name,
-                    msg,
-                    callee.annotations.iter().find(|a| a.identifier.name == sym::no_inline).unwrap().span,
-                ));
+            if cond && let Some(annotation) = no_inline {
+                self.state.handler.emit_warning_once(
+                    annotation.span,
+                    crate::errors::type_checker::no_inline_ignored(callee.identifier.name, msg, annotation.span),
+                );
             }
             cond
         };
 
-        let optional_cond = |cond: bool| -> bool { !has_no_inline_annotation && cond };
+        let optional_cond = |cond: bool| -> bool { no_inline.is_none() && cond };
 
         // Submodule functions are always inlined: Aleo resources are flat identifiers, so there
         // is no bytecode representation for `path::nested::fn`. This applies identically to
@@ -296,15 +295,18 @@ impl AstReconstructor for TransformVisitor<'_> {
                     "this function has an argument naming an optional",
                 ) ||
                 mandatory_cond(
-                    self.always_inline.contains(&vec![callee.identifier.name]),
+                    self.always_inline.contains(function_location),
                     "this function has been called from another function",
                 ) ||
+                // A snarkVM closure needs at least one input. A function with no arguments, or
+                // with only empty-typed ones, would become a closure with no inputs, so it must be inlined.
+                mandatory_cond(callee.input.is_empty(), "this function has no arguments") ||
+                mandatory_cond(
+                    callee.input.iter().all(|arg| arg.type_.kind().is_empty()),
+                    "this function has only empty arguments",
+                ) ||
                 // Called only once
-                optional_cond(*call_count_ref == 1) ||
-                // Has no arguments
-                optional_cond(callee.input.is_empty()) ||
-                // Has only empty arguments
-                optional_cond(callee.input.iter().all(|arg| arg.type_.kind().is_empty()))
+                optional_cond(*call_count_ref == 1)
                 }
                 Variant::EntryPoint | Variant::Finalize | Variant::View => false,
             };
@@ -322,16 +324,49 @@ impl AstReconstructor for TransformVisitor<'_> {
                 .zip_eq(input.arguments)
                 .collect::<IndexMap<_, _>>();
 
-            // Function to replace path expressions with their corresponding const argument or keep them unchanged.
-            let replace_path = |expr: &Expression| match expr {
-                Expression::Path(path) => parameter_to_argument
-                    .get(&path.identifier().name)
-                    .map_or(Expression::Path(path.clone()), |expr| expr.clone()),
-                _ => expr.clone(),
+            // Library functions keep the context of the program that uses them.
+            let context_program = (function_location.program != self.program
+                && !self.state.symbol_table.is_library(function_location.program))
+            .then_some(function_location.program);
+
+            let replace_expression = |expr: &Expression| {
+                // Keep caller arguments in their original context.
+                if let Expression::Path(path) = expr {
+                    return parameter_to_argument
+                        .get(&path.identifier().name)
+                        .map_or_else(|| expr.clone(), Clone::clone);
+                }
+
+                // Preserve a concrete callee's program context when its body moves to another unit.
+                if let (Some(program), Expression::Intrinsic(intrinsic)) = (context_program, expr) {
+                    let name = match intrinsic.name {
+                        sym::_self_address | sym::_self_id => {
+                            return Literal::address(
+                                program.to_string(),
+                                intrinsic.span,
+                                self.state.node_builder.next_id(),
+                            )
+                            .into();
+                        }
+                        sym::_self_checksum => sym::_program_checksum,
+                        sym::_self_edition => sym::_program_edition,
+                        sym::_self_program_owner => sym::_program_owner,
+                        _ => return expr.clone(),
+                    };
+                    let address_id = self.state.node_builder.next_id();
+                    self.state.type_table.insert(address_id, Type::ADDRESS);
+                    return IntrinsicExpression {
+                        name,
+                        arguments: vec![Literal::address(program.to_string(), intrinsic.span, address_id).into()],
+                        id: self.state.node_builder.next_id(),
+                        ..intrinsic.as_ref().clone()
+                    }
+                    .into();
+                }
+                expr.clone()
             };
 
-            // Replace path expressions with their corresponding const argument or keep them unchanged.
-            let reconstructed_block = Replacer::new(replace_path, false /* refresh IDs */, self.state)
+            let reconstructed_block = Replacer::new(replace_expression, false /* refresh IDs */, self.state)
                 .reconstruct_block(callee.block.clone())
                 .0;
 

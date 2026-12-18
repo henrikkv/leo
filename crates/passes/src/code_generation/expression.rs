@@ -37,6 +37,7 @@ use leo_ast::{
     IntrinsicExpression,
     Literal,
     LiteralVariant,
+    Location,
     MemberAccess,
     NetworkName,
     Node,
@@ -53,7 +54,7 @@ use leo_ast::{
     Variant,
 };
 use snarkvm::{
-    prelude::{CanaryV0, MainnetV0, TestnetV0},
+    prelude::{MainnetV0, TestnetV0},
     synthesizer::program::SerializeVariant,
 };
 
@@ -76,7 +77,7 @@ impl CodeGeneratingVisitor<'_> {
         let some_expr = |(expr, stmts): (AleoExpr, Vec<AleoStmt>)| (Some(expr), stmts);
 
         match input {
-            Expression::ArrayAccess(expr) => (Some(self.visit_array_access(expr)), vec![]),
+            Expression::ArrayAccess(expr) => some_expr(self.visit_array_access(expr)),
             Expression::MemberAccess(expr) => {
                 let (expr, stmts) = self.visit_member_access(expr);
                 (Some(expr), stmts)
@@ -283,15 +284,26 @@ impl CodeGeneratingVisitor<'_> {
         (AleoExpr::Reg(dest_reg), instructions)
     }
 
+    fn aggregate_operand(&mut self, operand: AleoExpr, instructions: &mut Vec<AleoStmt>) -> AleoExpr {
+        // Outside finalize, snarkVM rejects generator operands in aggregate casts.
+        if operand.is_generator_operand() && !self.variant.unwrap().is_finalize() {
+            let dest = self.next_register();
+            instructions.push(AleoStmt::Cast(operand, dest.clone(), AleoType::Group));
+            AleoExpr::Reg(dest)
+        } else {
+            operand
+        }
+    }
+
     fn visit_array(&mut self, input: &ArrayExpression) -> (AleoExpr, Vec<AleoStmt>) {
         let mut instructions = vec![];
         let operands = input
             .elements
             .iter()
-            .map(|expr| self.visit_expression(expr))
-            .filter_map(|(operand, operand_instructions)| {
+            .filter_map(|expr| {
+                let (operand, operand_instructions) = self.visit_expression(expr);
                 instructions.extend(operand_instructions);
-                operand
+                Some(self.aggregate_operand(operand?, &mut instructions))
             })
             .collect();
 
@@ -395,15 +407,14 @@ impl CodeGeneratingVisitor<'_> {
             .members
             .iter()
             .filter_map(|member| {
-                if let Some(expr) = member.expression.as_ref() {
-                    // Visit variable expression.
-                    let (variable_operand, variable_instructions) = self.visit_expression(expr);
-                    instructions.extend(variable_instructions);
-
-                    variable_operand
+                let operand = if let Some(expr) = member.expression.as_ref() {
+                    let (operand, stmts) = self.visit_expression(expr);
+                    instructions.extend(stmts);
+                    operand?
                 } else {
-                    Some(self.visit_path(&Path::from(member.identifier).to_local()))
-                }
+                    self.visit_path(&Path::from(member.identifier).to_local())
+                };
+                Some(self.aggregate_operand(operand, &mut instructions))
             })
             .collect();
 
@@ -417,9 +428,19 @@ impl CodeGeneratingVisitor<'_> {
         (AleoExpr::Reg(dest_reg), instructions)
     }
 
-    fn visit_array_access(&mut self, input: &ArrayAccess) -> AleoExpr {
-        let (array_operand, _) = self.visit_expression(&input.array);
-        let array_operand = array_operand.expect("Trying to access an element of an empty expression.");
+    fn visit_array_access(&mut self, input: &ArrayAccess) -> (AleoExpr, Vec<AleoStmt>) {
+        let (array_operand, mut instructions) = self.visit_expression(&input.array);
+        let mut array_operand = array_operand.expect("Trying to access an element of an empty expression.");
+
+        // snarkVM can index a register but not a checksum operand. Wrap the checksum
+        // in a one-element array so the cast can take the whole checksum as input.
+        if matches!(array_operand, AleoExpr::Checksum(_)) {
+            let ty = self.state.types.resolve(self.state.type_table.get(&input.array.id()).unwrap());
+            let wrapper = AleoType::Array { inner: Box::new(self.visit_type(&ty)), len: 1 };
+            let dest = self.next_register();
+            instructions.push(AleoStmt::Cast(array_operand, dest.clone(), wrapper));
+            array_operand = AleoExpr::ArrayAccess(Box::new(AleoExpr::Reg(dest)), Box::new(AleoExpr::U32(0)));
+        }
 
         assert!(
             matches!(
@@ -437,7 +458,7 @@ impl CodeGeneratingVisitor<'_> {
             _ => panic!("Array indices must be integer literals"),
         };
 
-        AleoExpr::ArrayAccess(Box::new(array_operand), Box::new(index_operand))
+        (AleoExpr::ArrayAccess(Box::new(array_operand), Box::new(index_operand)), instructions)
     }
 
     fn visit_member_access(&mut self, input: &MemberAccess) -> (AleoExpr, Vec<AleoStmt>) {
@@ -468,6 +489,7 @@ impl CodeGeneratingVisitor<'_> {
     fn visit_repeat(&mut self, input: &RepeatExpression) -> (AleoExpr, Vec<AleoStmt>) {
         let (operand, mut operand_instructions) = self.visit_expression(&input.expr);
         let operand = operand.expect("Trying to repeat an empty expression");
+        let operand = self.aggregate_operand(operand, &mut operand_instructions);
 
         let count = input.count.as_u32().expect("repeat count should be known at this point");
 
@@ -606,17 +628,19 @@ impl CodeGeneratingVisitor<'_> {
     ///
     /// Panics if the interface type is not a composite or the symbol table entry is missing (both
     /// are guaranteed by the type checker).
-    fn lookup_dynamic_op_interface(&self, input: &DynamicOpExpression) -> Interface {
+    fn lookup_dynamic_op_interface<'a>(&self, input: &'a DynamicOpExpression) -> (&'a Location, Interface) {
         let caller_program = self.program_id.expect("Dynamic ops only appear within programs.").as_symbol();
         let TypeKind::Composite(CompositeType { path: interface_path, .. }) = &input.interface else {
             panic!("Dynamic ops can only be done over interface types, got `{}`", input.interface);
         };
         let interface_location = interface_path.try_global_location().expect("Should be resolved by now.");
-        self.state
+        let interface = self
+            .state
             .symbol_table
             .lookup_interface(caller_program, interface_location)
             .expect("Type checking guarantees interface exists")
-            .clone()
+            .clone();
+        (interface_location, interface)
     }
 
     /// Emits code for the PROG and NET operands shared by all dynamic instructions.
@@ -655,7 +679,7 @@ impl CodeGeneratingVisitor<'_> {
         };
         let op_name = op.name;
 
-        let interface = self.lookup_dynamic_op_interface(input);
+        let (_, interface) = self.lookup_dynamic_op_interface(input);
         let mapping_proto = interface
             .mappings
             .iter()
@@ -695,7 +719,7 @@ impl CodeGeneratingVisitor<'_> {
             panic!("visit_dynamic_function_call expects a DynamicOpKind::Call");
         };
 
-        let interface = self.lookup_dynamic_op_interface(input);
+        let (interface_location, interface) = self.lookup_dynamic_op_interface(input);
 
         let (_, func_proto) = interface
             .functions
@@ -727,7 +751,7 @@ impl CodeGeneratingVisitor<'_> {
             .iter()
             .map(|inp| {
                 let viz = AleoVisibility::maybe_from(inp.mode()).or(Some(AleoVisibility::Private));
-                self.dynamic_call_input_type(inp.type_.kind(), viz, Some(&interface))
+                self.dynamic_call_input_type(inp.type_.kind(), viz, Some((interface_location, &interface)))
             })
             .collect();
 
@@ -747,7 +771,9 @@ impl CodeGeneratingVisitor<'_> {
         let output_types: Vec<(AleoType, Option<AleoVisibility>)> = func_proto
             .output
             .iter()
-            .map(|out| self.dynamic_call_output_type(out.type_.kind(), out.mode, Some(&interface)))
+            .map(|out| {
+                self.dynamic_call_output_type(out.type_.kind(), out.mode, Some((interface_location, &interface)))
+            })
             .collect();
 
         let dest_exprs: Vec<AleoExpr> = destinations.iter().cloned().map(AleoExpr::Reg).collect();
@@ -936,7 +962,7 @@ impl CodeGeneratingVisitor<'_> {
                     )),
                     vec![],
                 ),
-                Intrinsic::SelfChecksum => (Some(AleoExpr::RawName("checksum".into())), vec![]),
+                Intrinsic::SelfChecksum => (Some(AleoExpr::Checksum("checksum".into())), vec![]),
                 Intrinsic::SelfEdition => (Some(AleoExpr::RawName("edition".into())), vec![]),
                 Intrinsic::SelfProgramOwner => (Some(AleoExpr::RawName("program_owner".into())), vec![]),
                 Intrinsic::SelfCaller => (Some(AleoExpr::RawName("self.caller".into())), vec![]),
@@ -956,9 +982,6 @@ impl CodeGeneratingVisitor<'_> {
                     let type_ = match self.state.network {
                         NetworkName::TestnetV0 => AleoType::from(
                             type_.to_snarkvm::<TestnetV0>().expect("TYC guarantees that the type is valid"),
-                        ),
-                        NetworkName::CanaryV0 => AleoType::from(
-                            type_.to_snarkvm::<CanaryV0>().expect("TYC guarantees that the type is valid"),
                         ),
                         NetworkName::MainnetV0 => AleoType::from(
                             type_.to_snarkvm::<MainnetV0>().expect("TYC guarantees that the type is valid"),
@@ -1002,8 +1025,8 @@ impl CodeGeneratingVisitor<'_> {
                     (Some(AleoExpr::Reg(dest_reg)), vec![instruction])
                 }
                 Intrinsic::GroupGen => (Some(AleoExpr::RawName("group::GEN".into())), vec![]),
-                Intrinsic::AleoGenerator => (Some(AleoExpr::RawName("aleo::GENERATOR".into())), vec![]),
-                Intrinsic::AleoGeneratorPowers => (Some(AleoExpr::RawName("aleo::GENERATOR_POWERS".into())), vec![]),
+                Intrinsic::AleoGenerator => (Some(AleoExpr::Generator), vec![]),
+                Intrinsic::AleoGeneratorPowers => (Some(AleoExpr::GeneratorPowers), vec![]),
                 Intrinsic::ChaChaRand(type_) => {
                     let dest_reg = self.next_register();
                     let instruction = AleoStmt::RandChacha(dest_reg.clone(), type_.into());
@@ -1057,7 +1080,7 @@ impl CodeGeneratingVisitor<'_> {
                     (None, vec![instruction])
                 }
                 Intrinsic::ProgramChecksum => {
-                    (Some(AleoExpr::RawName(generate_program_core(&args[0].to_string(), "checksum"))), vec![])
+                    (Some(AleoExpr::Checksum(generate_program_core(&args[0].to_string(), "checksum"))), vec![])
                 }
                 Intrinsic::ProgramEdition => {
                     (Some(AleoExpr::RawName(generate_program_core(&args[0].to_string(), "edition"))), vec![])
@@ -1072,7 +1095,7 @@ impl CodeGeneratingVisitor<'_> {
                     let component = args[1].to_string();
                     let component = component.trim_matches('\'');
                     let name = format!("{component}/checksum");
-                    (Some(AleoExpr::RawName(generate_program_core(&args[0].to_string(), &name))), vec![])
+                    (Some(AleoExpr::Checksum(generate_program_core(&args[0].to_string(), &name))), vec![])
                 }
                 Intrinsic::Serialize(variant) => {
                     // Get the input type.
@@ -1094,11 +1117,6 @@ impl CodeGeneratingVisitor<'_> {
                             &struct_not_supported,
                         ),
                         NetworkName::MainnetV0 => input_type.size_in_bits::<MainnetV0, _, _>(
-                            is_raw,
-                            &struct_not_supported,
-                            &struct_not_supported,
-                        ),
-                        NetworkName::CanaryV0 => input_type.size_in_bits::<CanaryV0, _, _>(
                             is_raw,
                             &struct_not_supported,
                             &struct_not_supported,
